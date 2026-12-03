@@ -18,6 +18,7 @@ use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\DashboardController;
 use App\Http\Controllers\Api\V1\StoreController;
 use App\Http\Controllers\Api\V1\ShopProductController;
+use App\Http\Controllers\Api\V1\ClientAuthController;
 
 Route::prefix('v1')->group(function () {
     
@@ -41,6 +42,29 @@ Route::prefix('v1')->group(function () {
         Route::post('/orders', [OrderController::class, 'storeWebOrder']);
         Route::get('/orders/track/{identifier}', [OrderController::class, 'trackWebOrder']);
         Route::get('/orders/{identifier}', [OrderController::class, 'trackWebOrder']);
+
+        // Public Customer Auth, Client-Only Forgot Password & Social OAuth (Gmail, Facebook, iCloud)
+        Route::prefix('auth')->group(function () {
+            Route::post('/register', [ClientAuthController::class, 'register']);
+            Route::post('/login', [ClientAuthController::class, 'login']);
+            Route::post('/forgot-password', [ClientAuthController::class, 'forgotPassword']);
+            Route::post('/reset-password', [ClientAuthController::class, 'resetPassword']);
+
+            Route::get('/oauth/providers', [ClientAuthController::class, 'oauthProviders']);
+            Route::get('/oauth/{provider}/redirect', [ClientAuthController::class, 'oauthRedirect']);
+            Route::match(['get', 'post'], '/oauth/{provider}/callback', [ClientAuthController::class, 'oauthCallback']);
+            Route::post('/oauth/exchange', [ClientAuthController::class, 'oauthExchange']);
+            Route::post('/oauth/{provider}/demo', [ClientAuthController::class, 'oauthDemoLogin']);
+        });
+
+        // Authenticated Client Dashboard & Account Management (CLIENT only)
+        Route::middleware(['auth:sanctum', 'role:CLIENT'])->group(function () {
+            Route::get('/auth/me', [ClientAuthController::class, 'me']);
+            Route::post('/auth/logout', [ClientAuthController::class, 'logout']);
+            Route::get('/account/dashboard', [ClientAuthController::class, 'dashboard']);
+            Route::put('/account/profile', [ClientAuthController::class, 'updateProfile']);
+            Route::post('/account/change-password', [ClientAuthController::class, 'changePassword']);
+        });
     });
     Route::get('/shop-products', [ShopProductController::class, 'getShopProducts']);
     Route::post('/orders', [OrderController::class, 'storeWebOrder']);
@@ -52,6 +76,7 @@ Route::prefix('v1')->group(function () {
     Route::middleware('auth:sanctum')->group(function () {
         Route::get('/me', [AuthController::class, 'me']);
         Route::post('/logout', [AuthController::class, 'logout']);
+        Route::post('/change-password', [AuthController::class, 'changePassword']);
 
         // Shared Barcode Search (Accessible by ADMIN, CAISSIER, and MAGASINIER)
         Route::get('/stock/barcode/{barcode}', [StockController::class, 'findByBarcode']);

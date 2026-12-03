@@ -16,7 +16,14 @@ class User extends Authenticatable
         'name',
         'email',
         'password',
+        'has_local_password',
         'store_id',
+        'phone',
+        'city',
+        'address',
+        'avatar_url',
+        'oauth_provider',
+        'oauth_provider_id',
     ];
 
     protected $hidden = [
@@ -29,11 +36,17 @@ class User extends Authenticatable
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'has_local_password' => 'boolean',
         ];
     }
 
     public function store()
     {
         return $this->belongsTo(Store::class);
+    }
+
+    public function orders()
+    {
+        return $this->hasMany(Order::class);
     }
 }

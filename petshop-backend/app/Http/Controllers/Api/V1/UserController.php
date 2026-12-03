@@ -18,6 +18,7 @@ class UserController extends Controller
     public function index(): JsonResponse
     {
         $users = User::with(['roles:id,name', 'store:id,name,code'])
+            ->whereHas('roles', fn ($q) => $q->whereIn('name', ['ADMIN', 'CAISSIER', 'MAGASINIER']))
             ->select('id', 'name', 'email', 'store_id', 'created_at')
             ->latest()
             ->get();

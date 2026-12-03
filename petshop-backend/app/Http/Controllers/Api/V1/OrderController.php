@@ -155,8 +155,12 @@ class OrderController extends Controller
                     ? $validated['address']
                     : ($validated['delivery_type'] === 'PICKUP_STORE' ? 'Retrait en Magasin' : 'Livraison à domicile');
 
+                // Attach authenticated storefront client if Bearer token was supplied
+                $authUser = auth('sanctum')->user();
+
                 // Create Order with source = 'WEB' and status = 'PENDING'
                 $newOrder = Order::create([
+                    'user_id'          => $authUser?->id,
                     'customer_name'    => $validated['customer_name'],
                     'phone'            => $phone,
                     'customer_phone'   => $phone,

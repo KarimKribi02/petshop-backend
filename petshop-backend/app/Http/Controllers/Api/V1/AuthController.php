@@ -34,6 +34,14 @@ class AuthController extends Controller
             ], 401);
         }
 
+        // Block CLIENT-only accounts from accessing the staff Admin/POS interface
+        if ($user->hasRole('CLIENT') && ! $user->hasAnyRole(['ADMIN', 'CAISSIER', 'MAGASINIER'])) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Cet espace est réservé au personnel. Veuillez vous connecter depuis la boutique client.',
+            ], 403);
+        }
+
         // 3. Delete old tokens (Optionnel: Max 1 active session per user)
         $user->tokens()->delete();
 
@@ -84,6 +92,48 @@ class AuthController extends Controller
                 'permissions' => $user->getAllPermissions()->pluck('name'),
             ]
         ]);
+    }
+
+    /**
+     * Change Password for the Current Authenticated User
+     * Accessible by all authenticated roles (ADMIN, CAISSIER, MAGASINIER)
+     */
+    public function changePassword(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'current_password' => ['required', 'string'],
+            'new_password'     => ['required', 'string', 'min:6', 'confirmed', 'different:current_password'],
+        ], [
+            'current_password.required' => 'Le mot de passe actuel est obligatoire.',
+            'new_password.required'     => 'Le nouveau mot de passe est obligatoire.',
+            'new_password.min'          => 'Le nouveau mot de passe doit contenir au moins 6 caractères.',
+            'new_password.confirmed'    => 'La confirmation du nouveau mot de passe ne correspond pas.',
+            'new_password.different'    => 'Le nouveau mot de passe doit être différent de l’actuel.',
+        ]);
+
+        $user = $request->user();
+
+        if (! Hash::check($validated['current_password'], $user->password)) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Le mot de passe actuel est incorrect.',
+            ], 422);
+        }
+
+        $user->update([
+            'password' => Hash::make($validated['new_password']),
+        ]);
+
+        // Revoke any other active tokens while keeping the current session
+        $currentTokenId = $request->user()->currentAccessToken()?->id;
+        if ($currentTokenId) {
+            $user->tokens()->where('id', '!=', $currentTokenId)->delete();
+        }
+
+        return response()->json([
+            'status'  => 'success',
+            'message' => 'Mot de passe modifié avec succès !',
+        ], 200);
     }
 
     /**
