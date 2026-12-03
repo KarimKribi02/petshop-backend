@@ -41,6 +41,9 @@ class ClientAuthController extends Controller
 
     private function formatClientPayload(User $user): array
     {
+        $provider = $user->provider_name ?: $user->oauth_provider;
+        $avatar = $user->avatar ?: $user->avatar_url;
+
         return [
             'id'                 => $user->id,
             'name'               => $user->name,
@@ -48,8 +51,11 @@ class ClientAuthController extends Controller
             'phone'              => $user->phone,
             'city'               => $user->city,
             'address'            => $user->address,
-            'avatar_url'         => $user->avatar_url,
-            'oauth_provider'     => $user->oauth_provider,
+            'avatar'             => $avatar,
+            'avatar_url'         => $avatar,
+            'provider_name'      => $provider,
+            'provider_id'        => $user->provider_id ?: $user->oauth_provider_id,
+            'oauth_provider'     => $provider,
             'has_local_password' => (bool) ($user->has_local_password ?? true),
             'roles'              => $user->getRoleNames(),
             'created_at'         => $user->created_at,
@@ -476,8 +482,12 @@ class ClientAuthController extends Controller
         $providers = [];
         foreach (self::ALLOWED_PROVIDERS as $provider) {
             $cfg = config("services.{$provider}", []);
+            $configured = ! empty(trim((string) ($cfg['client_id'] ?? '')))
+                && ! empty(trim((string) ($cfg['client_secret'] ?? '')));
+
             $providers[$provider] = [
-                'configured' => ! empty($cfg['client_id']) && ! empty($cfg['client_secret']),
+                'configured'   => $configured,
+                'redirect_url' => url("/auth/{$provider}/redirect"),
             ];
         }
 
@@ -501,22 +511,37 @@ class ClientAuthController extends Controller
         }
 
         $cfg = config("services.{$provider}", []);
-        if (empty($cfg['client_id']) || empty($cfg['client_secret'])) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => "L’authentification {$provider} n’est pas encore configurée dans le fichier .env.",
-            ], 503);
+        $clientId = trim((string) ($cfg['client_id'] ?? ''));
+        $clientSecret = trim((string) ($cfg['client_secret'] ?? ''));
+        $redirectUri = trim((string) ($cfg['redirect'] ?? '')) ?: url("/auth/{$provider}/callback");
+
+        if ($clientId === '' || $clientSecret === '') {
+            $storefrontUrl = rtrim((string) config('services.storefront.url', 'http://localhost:3000'), '/');
+            if (request()->expectsJson()) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => "L’authentification {$provider} n’est pas encore configurée dans le fichier .env.",
+                ], 503);
+            }
+            return redirect()->away(
+                "{$storefrontUrl}/login?oauth_error=" . urlencode("La connexion via {$provider} n'est pas encore configurée (.env).")
+            );
         }
 
-        $state = Str::random(40);
-        Cache::put("oauth_state:{$provider}:{$state}", true, now()->addMinutes(10));
+        // Stateless CSRF state persisted in cache (safe for Apple cross-site POST form_post)
+        $state = Str::random(48);
+        Cache::put("oauth_state:{$provider}:{$state}", [
+            'redirect_uri' => $redirectUri,
+            'issued_at'    => now()->timestamp,
+        ], now()->addMinutes(10));
 
         if ($provider === 'google') {
             $url = 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query([
-                'client_id'     => $cfg['client_id'],
-                'redirect_uri'  => $cfg['redirect'],
+                'client_id'     => $clientId,
+                'redirect_uri'  => $redirectUri,
                 'response_type' => 'code',
                 'scope'         => 'openid email profile',
+                'access_type'   => 'online',
                 'state'         => $state,
                 'prompt'        => 'select_account',
             ]);
@@ -525,8 +550,8 @@ class ClientAuthController extends Controller
 
         if ($provider === 'facebook') {
             $url = 'https://www.facebook.com/v19.0/dialog/oauth?' . http_build_query([
-                'client_id'     => $cfg['client_id'],
-                'redirect_uri'  => $cfg['redirect'],
+                'client_id'     => $clientId,
+                'redirect_uri'  => $redirectUri,
                 'response_type' => 'code',
                 'scope'         => 'email,public_profile',
                 'state'         => $state,
@@ -534,10 +559,10 @@ class ClientAuthController extends Controller
             return redirect()->away($url);
         }
 
-        // Apple (iCloud)
+        // Apple (iCloud) — stateless OpenID Connect form_post flow
         $url = 'https://appleid.apple.com/auth/authorize?' . http_build_query([
-            'client_id'     => $cfg['client_id'],
-            'redirect_uri'  => $cfg['redirect'],
+            'client_id'     => $clientId,
+            'redirect_uri'  => $redirectUri,
             'response_type' => 'code',
             'response_mode' => 'form_post',
             'scope'         => 'name email',
@@ -548,7 +573,8 @@ class ClientAuthController extends Controller
     }
 
     /**
-     * OAuth Step 2: Handle provider callback, create/link CLIENT account, redirect to storefront with one-time exchange code
+     * OAuth Step 2: Handle provider callback (GET & POST), create/link CLIENT account,
+     * and redirect back to storefront with a single-use short-lived exchange code.
      */
     public function oauthCallback(string $provider, Request $request): RedirectResponse
     {
@@ -561,24 +587,28 @@ class ClientAuthController extends Controller
 
         $state = (string) $request->input('state', '');
         $code = (string) $request->input('code', '');
+        $cachedState = $state !== '' ? Cache::pull("oauth_state:{$provider}:{$state}") : null;
 
-        if ($request->filled('error') || $state === '' || $code === '' || ! Cache::pull("oauth_state:{$provider}:{$state}")) {
-            return redirect()->away("{$storefrontUrl}/login?oauth_error=" . urlencode('Authentification annulée ou session expirée.'));
+        if ($request->filled('error') || $state === '' || $code === '' || ! $cachedState) {
+            return redirect()->away("{$storefrontUrl}/login?oauth_error=" . urlencode('Authentification annulée ou session OAuth expirée.'));
         }
 
         $cfg = config("services.{$provider}", []);
+        if (is_array($cachedState) && ! empty($cachedState['redirect_uri'])) {
+            $cfg['redirect'] = $cachedState['redirect_uri'];
+        }
 
         try {
             $profile = $this->fetchOAuthProfile($provider, $code, $cfg, $request);
-            if (! $profile || empty($profile['email'])) {
-                return redirect()->away("{$storefrontUrl}/login?oauth_error=" . urlencode('Impossible de récupérer votre adresse email depuis ce fournisseur.'));
+            if (! $profile || empty($profile['provider_id'])) {
+                return redirect()->away("{$storefrontUrl}/login?oauth_error=" . urlencode('Impossible de vérifier votre identité auprès du fournisseur.'));
             }
 
             $result = $this->findOrCreateOAuthClient(
                 $provider,
                 $profile['provider_id'],
-                $profile['email'],
-                $profile['name'],
+                $profile['email'] ?? null,
+                $profile['name'] ?? null,
                 $profile['avatar_url'] ?? null
             );
 
@@ -697,15 +727,24 @@ class ClientAuthController extends Controller
     private function findOrCreateOAuthClient(
         string $provider,
         string $providerId,
-        string $email,
-        string $name,
+        ?string $email,
+        ?string $name,
         ?string $avatarUrl
     ): array {
-        $email = strtolower(trim($email));
-        $user = User::where('oauth_provider', $provider)
-            ->where('oauth_provider_id', $providerId)
+        $normalizedEmail = $email ? strtolower(trim($email)) : null;
+
+        // 1. Primary lookup by (provider_name, provider_id) — handles Apple repeat logins where email is omitted
+        $user = User::where('provider_name', $provider)
+            ->where('provider_id', $providerId)
             ->first()
-            ?? User::where('email', $email)->first();
+            ?? User::where('oauth_provider', $provider)
+                ->where('oauth_provider_id', $providerId)
+                ->first();
+
+        // 2. Secondary lookup by verified email (safe linking for existing CLIENT accounts)
+        if (! $user && $normalizedEmail) {
+            $user = User::where('email', $normalizedEmail)->first();
+        }
 
         if ($user) {
             if ($this->isStaffUser($user)) {
@@ -714,23 +753,50 @@ class ClientAuthController extends Controller
                 ];
             }
 
+            $resolvedProvider = $user->provider_name ?: ($user->oauth_provider ?: $provider);
+            $resolvedProviderId = $user->provider_id ?: ($user->oauth_provider_id ?: $providerId);
+            $resolvedAvatar = $avatarUrl ?: ($user->avatar ?: $user->avatar_url);
+
             $user->update([
-                'oauth_provider'    => $user->oauth_provider ?: $provider,
-                'oauth_provider_id' => $user->oauth_provider_id ?: $providerId,
-                'avatar_url'        => $avatarUrl ?: $user->avatar_url,
+                'provider_name'     => $resolvedProvider,
+                'provider_id'       => $resolvedProviderId,
+                'avatar'            => $resolvedAvatar,
+                'oauth_provider'    => $resolvedProvider,
+                'oauth_provider_id' => $resolvedProviderId,
+                'avatar_url'        => $resolvedAvatar,
             ]);
 
             if (! $user->hasRole('CLIENT')) {
                 $user->assignRole($this->ensureClientRole());
             }
         } else {
+            // Fallback email & display name when Apple/Facebook omits email or name
+            $defaultLabels = [
+                'google'   => 'Client Google',
+                'facebook' => 'Client Facebook',
+                'apple'    => 'Client iCloud',
+            ];
+            $fallbackEmail = $normalizedEmail ?: sprintf(
+                '%s_%s@%s.local',
+                $provider,
+                substr(hash('sha256', $providerId), 0, 16),
+                $provider === 'apple' ? 'privaterelay.appleid' : $provider
+            );
+            $cleanName = trim((string) $name);
+            $resolvedName = $cleanName !== ''
+                ? $cleanName
+                : ($normalizedEmail ? explode('@', $normalizedEmail)[0] : ($defaultLabels[$provider] ?? 'Client'));
+
             $clientRole = $this->ensureClientRole();
             $user = User::create([
-                'name'               => $name ?: explode('@', $email)[0],
-                'email'              => $email,
+                'name'               => $resolvedName,
+                'email'              => $fallbackEmail,
                 'password'           => Hash::make(Str::random(32)),
                 'has_local_password' => false,
+                'avatar'             => $avatarUrl,
                 'avatar_url'         => $avatarUrl,
+                'provider_name'      => $provider,
+                'provider_id'        => $providerId,
                 'oauth_provider'     => $provider,
                 'oauth_provider_id'  => $providerId,
                 'email_verified_at'  => now(),
@@ -748,12 +814,14 @@ class ClientAuthController extends Controller
 
     private function fetchOAuthProfile(string $provider, string $code, array $cfg, Request $request): ?array
     {
+        $redirectUri = trim((string) ($cfg['redirect'] ?? '')) ?: url("/auth/{$provider}/callback");
+
         if ($provider === 'google') {
             $tokenRes = Http::asForm()->post('https://oauth2.googleapis.com/token', [
                 'code'          => $code,
                 'client_id'     => $cfg['client_id'],
                 'client_secret' => $cfg['client_secret'],
-                'redirect_uri'  => $cfg['redirect'],
+                'redirect_uri'  => $redirectUri,
                 'grant_type'    => 'authorization_code',
             ])->throw()->json();
 
@@ -763,8 +831,8 @@ class ClientAuthController extends Controller
 
             return [
                 'provider_id' => (string) ($profile['sub'] ?? ''),
-                'email'       => (string) ($profile['email'] ?? ''),
-                'name'        => (string) ($profile['name'] ?? ''),
+                'email'       => ! empty($profile['email']) ? (string) $profile['email'] : null,
+                'name'        => ! empty($profile['name']) ? (string) $profile['name'] : null,
                 'avatar_url'  => $profile['picture'] ?? null,
             ];
         }
@@ -773,7 +841,7 @@ class ClientAuthController extends Controller
             $tokenRes = Http::get('https://graph.facebook.com/v19.0/oauth/access_token', [
                 'client_id'     => $cfg['client_id'],
                 'client_secret' => $cfg['client_secret'],
-                'redirect_uri'  => $cfg['redirect'],
+                'redirect_uri'  => $redirectUri,
                 'code'          => $code,
             ])->throw()->json();
 
@@ -784,41 +852,129 @@ class ClientAuthController extends Controller
 
             return [
                 'provider_id' => (string) ($profile['id'] ?? ''),
-                'email'       => (string) ($profile['email'] ?? ''),
-                'name'        => (string) ($profile['name'] ?? ''),
+                'email'       => ! empty($profile['email']) ? (string) $profile['email'] : null,
+                'name'        => ! empty($profile['name']) ? (string) $profile['name'] : null,
                 'avatar_url'  => $profile['picture']['data']['url'] ?? null,
             ];
         }
 
-        // Apple (iCloud)
+        // Apple (iCloud) — exchange code for id_token, verify issuer/audience/expiry & parse optional first-login `user` JSON
         $tokenRes = Http::asForm()->post('https://appleid.apple.com/auth/token', [
             'client_id'     => $cfg['client_id'],
             'client_secret' => $cfg['client_secret'],
             'code'          => $code,
             'grant_type'    => 'authorization_code',
-            'redirect_uri'  => $cfg['redirect'],
+            'redirect_uri'  => $redirectUri,
         ])->throw()->json();
 
         $idToken = (string) ($tokenRes['id_token'] ?? '');
+        $claims = $this->decodeAndValidateAppleIdToken($idToken, (string) $cfg['client_id']);
+        if (! $claims || empty($claims['sub'])) {
+            return null;
+        }
+
+        // Apple only sends `user` JSON (firstName/lastName) on the very first sign-in
+        $appleName = null;
+        if ($request->filled('user')) {
+            $rawUserInput = $request->input('user');
+            $rawUser = is_array($rawUserInput)
+                ? $rawUserInput
+                : json_decode((string) $rawUserInput, true);
+            if (is_array($rawUser)) {
+                $first = trim((string) ($rawUser['name']['firstName'] ?? ''));
+                $last = trim((string) ($rawUser['name']['lastName'] ?? ''));
+                $combined = trim("{$first} {$last}");
+                if ($combined !== '') {
+                    $appleName = $combined;
+                }
+            }
+        }
+
+        return [
+            'provider_id' => (string) $claims['sub'],
+            'email'       => ! empty($claims['email']) ? (string) $claims['email'] : null,
+            'name'        => $appleName,
+            'avatar_url'  => null,
+        ];
+    }
+
+    /**
+     * Validate Apple OIDC id_token claims (issuer, audience, expiry) and RS256 JWKS signature.
+     */
+    private function decodeAndValidateAppleIdToken(string $idToken, string $expectedClientId): ?array
+    {
         $parts = explode('.', $idToken);
         if (count($parts) !== 3) {
             return null;
         }
-        $claims = json_decode(base64_decode(strtr($parts[1], '-_', '+/')), true) ?: [];
 
-        $appleName = '';
-        if ($request->filled('user')) {
-            $rawUser = json_decode((string) $request->input('user'), true);
-            $first = $rawUser['name']['firstName'] ?? '';
-            $last = $rawUser['name']['lastName'] ?? '';
-            $appleName = trim("{$first} {$last}");
+        $base64UrlDecode = static function (string $input): string {
+            $padded = str_pad(strtr($input, '-_', '+/'), strlen($input) + (4 - strlen($input) % 4) % 4, '=');
+            return (string) base64_decode($padded);
+        };
+
+        $header = json_decode($base64UrlDecode($parts[0]), true);
+        $claims = json_decode($base64UrlDecode($parts[1]), true);
+        $signature = $base64UrlDecode($parts[2]);
+
+        if (! is_array($header) || ! is_array($claims)) {
+            return null;
         }
 
-        return [
-            'provider_id' => (string) ($claims['sub'] ?? ''),
-            'email'       => (string) ($claims['email'] ?? ''),
-            'name'        => $appleName ?: explode('@', (string) ($claims['email'] ?? 'client'))[0],
-            'avatar_url'  => null,
-        ];
+        if (($claims['iss'] ?? '') !== 'https://appleid.apple.com') {
+            return null;
+        }
+        if (($claims['aud'] ?? '') !== $expectedClientId) {
+            return null;
+        }
+        if (isset($claims['exp']) && (int) $claims['exp'] < time() - 60) {
+            return null;
+        }
+
+        // Verify RS256 signature against Apple's published JWKS keys
+        if (($header['alg'] ?? '') === 'RS256' && ! empty($header['kid'])) {
+            $jwks = Cache::remember('apple_oidc_jwks', now()->addHour(), function () {
+                return Http::timeout(10)->get('https://appleid.apple.com/auth/keys')->throw()->json();
+            });
+            $matchingKey = collect($jwks['keys'] ?? [])->firstWhere('kid', $header['kid']);
+            if (! $matchingKey || empty($matchingKey['n']) || empty($matchingKey['e'])) {
+                return null;
+            }
+            $pem = $this->jwkRsaToPem($base64UrlDecode($matchingKey['n']), $base64UrlDecode($matchingKey['e']));
+            $verified = openssl_verify("{$parts[0]}.{$parts[1]}", $signature, $pem, OPENSSL_ALGO_SHA256);
+            if ($verified !== 1) {
+                return null;
+            }
+        }
+
+        return $claims;
+    }
+
+    /**
+     * Convert raw RSA modulus (n) and exponent (e) from JWKS into PEM SubjectPublicKeyInfo.
+     */
+    private function jwkRsaToPem(string $modulus, string $exponent): string
+    {
+        $encodeLength = static function (int $len): string {
+            if ($len <= 0x7F) {
+                return chr($len);
+            }
+            $temp = ltrim(pack('N', $len), "\x00");
+            return chr(0x80 | strlen($temp)) . $temp;
+        };
+        $encodeInteger = static function (string $bytes) use ($encodeLength): string {
+            if (ord($bytes[0]) > 0x7F) {
+                $bytes = "\x00" . $bytes;
+            }
+            return "\x02" . $encodeLength(strlen($bytes)) . $bytes;
+        };
+
+        $rsaPubKey = "\x30" . $encodeLength(strlen($encodeInteger($modulus) . $encodeInteger($exponent)))
+            . $encodeInteger($modulus) . $encodeInteger($exponent);
+        $bitString = "\x03" . $encodeLength(strlen($rsaPubKey) + 1) . "\x00" . $rsaPubKey;
+        $algoId = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+        $spki = "\x30" . $encodeLength(strlen($algoId . $bitString)) . $algoId . $bitString;
+
+        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($spki), 64, "\n") . "-----END PUBLIC KEY-----\n";
     }
 }

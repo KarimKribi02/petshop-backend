@@ -21,7 +21,10 @@ class User extends Authenticatable
         'phone',
         'city',
         'address',
+        'avatar',
         'avatar_url',
+        'provider_name',
+        'provider_id',
         'oauth_provider',
         'oauth_provider_id',
     ];
