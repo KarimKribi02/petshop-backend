@@ -20,6 +20,9 @@ return [
     'allowed_methods' => ['*'],
 
     'allowed_origins' => [
+        'https://animalmarketonly.com',
+        'https://www.animalmarketonly.com',
+        'https://admin.animalmarketonly.com',
         'http://localhost:5173',
         'https://localhost:5173',
         'http://localhost:3000',
