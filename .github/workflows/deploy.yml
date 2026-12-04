@@ -19,8 +19,8 @@ jobs:
           port: ${{ secrets.SSH_PORT || 22 }}
           timeout: 60s
           command_timeout: 15m
-          script_stop: true
           script: |
+            set -e
             echo "=== 1. UPDATING BACKEND REPO ==="
             cd /var/www/petshop/petshop-backend
             if [ -d "petshop-backend" ]; then
